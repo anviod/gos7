@@ -57,6 +57,7 @@ const (
 	errCliInvalidParamNumber     = 0x02500000
 	errCliCannotChangeParam      = 0x02600000
 	errCliFunctionNotImplemented = 0x02700000
+	errCliPDUReferenceMismatch   = 0x02800000
 
 	code7Ok                    = 0
 	code7AddressOutOfRange     = 5
@@ -73,7 +74,7 @@ const (
 	code7DataOverPDU           = 34048
 )
 
-//ErrorText return a string error text from error code integer
+// ErrorText return a string error text from error code integer
 func ErrorText(err int) string {
 	switch err {
 	case 0:
@@ -176,12 +177,14 @@ func ErrorText(err int) string {
 		return "CLI : Cannot change this param now"
 	case errCliFunctionNotImplemented:
 		return "CLI : Function not implemented"
+	case errCliPDUReferenceMismatch:
+		return "CLI : PDU reference mismatch, the response answers another request"
 	default:
 		return "CLI : Unknown error (" + strconv.Itoa(err) + ")"
 	}
 }
 
-//CPUError specific CPU error after response
+// CPUError specific CPU error after response
 func CPUError(err uint) int {
 	switch err {
 	case 0:

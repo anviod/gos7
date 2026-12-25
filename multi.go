@@ -11,22 +11,23 @@ import (
 // S7DataItem represents a single data item for multiple read/write operations
 // S7DataItem 表示多读写操作中的单个数据项
 // Fields:
-//   Area - Memory area type (s7areadb/s7areamk/s7areape/s7areapa/s7areact/s7areatm)
-//   Area - 内存区域类型
-//   WordLen - Data type (s7wlbit/s7wlbyte/s7wlword/s7wldword/s7wlreal/s7wlcounter/s7wltimer)
-//   WordLen - 数据类型
-//   DBNumber - Data block number (only for DB area)
-//   DBNumber - 数据块编号（仅用于DB区域）
-//   Start - Start address within the area
-//   Start - 区域内的起始地址
-//   Bit - Bit position (only for bit operations)
-//   Bit - 位位置（仅用于位操作）
-//   Amount - Number of elements to read/write
-//   Amount - 要读写的元素数量
-//   Data - Data buffer for input/output
-//   Data - 输入/输出数据缓冲区
-//   Error - Error message if operation fails
-//   Error - 操作失败时的错误信息
+//
+//	Area - Memory area type (s7areadb/s7areamk/s7areape/s7areapa/s7areact/s7areatm)
+//	Area - 内存区域类型
+//	WordLen - Data type (s7wlbit/s7wlbyte/s7wlword/s7wldword/s7wlreal/s7wlcounter/s7wltimer)
+//	WordLen - 数据类型
+//	DBNumber - Data block number (only for DB area)
+//	DBNumber - 数据块编号（仅用于DB区域）
+//	Start - Start address within the area
+//	Start - 区域内的起始地址
+//	Bit - Bit position (only for bit operations)
+//	Bit - 位位置（仅用于位操作）
+//	Amount - Number of elements to read/write
+//	Amount - 要读写的元素数量
+//	Data - Data buffer for input/output
+//	Data - 输入/输出数据缓冲区
+//	Error - Error message if operation fails
+//	Error - 操作失败时的错误信息
 type S7DataItem struct {
 	Area     int
 	WordLen  int
