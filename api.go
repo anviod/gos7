@@ -130,13 +130,12 @@ type Client interface {
 	// GetCPInfo returns CP (Communication Processor) information
 	// GetCPInfo 返回CP（通信处理器）信息
 	GetCPInfo() (info S7CpInfo, err error)
-
-	// PGClockRead reads the PLC clock
-	// PGClockRead 读取PLC时钟
+	// PGClockRead sets the PLC clock to datetime (the name is historical and kept for compatibility)
+	// PGClockRead 将PLC时钟设置为 datetime（为兼容性保留历史命名）
 	PGClockRead(datetime time.Time) error
 
-	// PGClockWrite writes to the PLC clock
-	// PGClockWrite 写入PLC时钟
+	// PGClockWrite reads the PLC clock (the name is historical and kept for compatibility)
+	// PGClockWrite 读取PLC时钟（为兼容性保留历史命名）
 	PGClockWrite() (dt time.Time, err error)
 
 	/*************** Generic Area Operations ***************/
