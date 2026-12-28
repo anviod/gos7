@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -38,6 +39,26 @@ const (
 	s7wlreal    = 0x08 // Real (32 bit float) / 浮点数
 	s7wlcounter = 0x1C // Counter (16 bit) / 计数器
 	s7wltimer   = 0x1D // Timer (16 bit) / 定时器
+
+	// PLC Status
+	s7CpuStatusUnknown = 0
+	s7CpuStatusRun     = 8
+	s7CpuStatusStop    = 4
+
+	// S7 PDU types (ROSCTR) whose header carries an error class and code
+	s7PDUTypeAck     = 0x02
+	s7PDUTypeAckData = 0x03
+
+	//size header
+	sizeHeaderRead  int = 31 // Header Size when Reading
+	sizeHeaderWrite int = 35 // Header Size when Writing
+
+	// Result transport size
+	tsResBit   = 3
+	tsResByte  = 4
+	tsResInt   = 5
+	tsResReal  = 7
+	tsResOctet = 9
 )
 
 // Exported area and word length constants for S7DataItem usage
@@ -62,26 +83,11 @@ const (
 	S7WLCounter = s7wlcounter // Counter (16 bit) / 计数器
 	S7WLTimer   = s7wltimer   // Timer (16 bit) / 定时器
 
-	// PLC Status - PLC状态
-	s7CpuStatusUnknown = 0 // Unknown / 未知
-	s7CpuStatusRun     = 8 // Running / 运行中
-	s7CpuStatusStop    = 4 // Stopped / 停止
-
 	// PLC Status (exported) - PLC状态
 	S7CpuStatusUnknown = s7CpuStatusUnknown // Unknown / 未知
 	S7CpuStatusRun     = s7CpuStatusRun     // Running / 运行中
 	S7CpuStatusStop    = s7CpuStatusStop    // Stopped / 停止
 
-	// Header Size - 协议头大小
-	sizeHeaderRead  int = 31 // Header Size when Reading / 读取操作的协议头大小
-	sizeHeaderWrite int = 35 // Header Size when Writing / 写入操作的协议头大小
-
-	// Result Transport Size - 结果传输类型
-	tsResBit   = 3 // Bit result / 位结果
-	tsResByte  = 4 // Byte result / 字节结果
-	tsResInt   = 5 // Int result / 整数结果
-	tsResReal  = 7 // Real result / 浮点结果
-	tsResOctet = 9 // Octet result / 八位组结果
 )
 
 // PDULength variable stores PDU length after connection
@@ -109,6 +115,7 @@ type ClientHandler interface {
 type client struct {
 	packager    Packager
 	transporter Transporter
+	pduRef      uint32 // running PDU reference, see setPDUReference
 }
 
 // getPDU retrieves the negotiated PDU length from the transporter.
@@ -354,6 +361,10 @@ func (mb *client) readArea(area int, dbNumber int, start int, amount int, wordLe
 					// Check for CPU error
 					// 检查CPU错误
 					err = fmt.Errorf("%s", ErrorText(CPUError(uint(response.Data[21]))))
+				} else if itemSize := readItemSize(response.Data); itemSize != sizeRequested || size < 25+sizeRequested {
+					// The item does not hold the requested bytes. Copying anyway would
+					// fill the caller's buffer with bytes beyond the end of the telegram.
+					err = fmt.Errorf("%s: requested %d bytes, item holds %d bytes in a %d byte telegram", ErrorText(errCliInvalidDataSizeRecvd), sizeRequested, itemSize, size)
 				} else {
 					// Copy response data to buffer
 					// 将响应数据复制到缓冲区
@@ -387,6 +398,19 @@ func (mb *client) readArea(area int, dbNumber int, start int, amount int, wordLe
 //	wordlen - 数据类型
 //	buffer - Input buffer containing data to write
 //	buffer - 包含要写入数据的输入缓冲区
+
+// readItemSize returns the number of data bytes a Read Var response item
+// announces in bytes 23-24. The length field counts bits for the byte, word
+// and integer transport sizes and bytes for bit, octet string and real
+// (same convention as AGReadMulti).
+func readItemSize(response []byte) int {
+	size := int(binary.BigEndian.Uint16(response[23:]))
+	if ts := response[22]; ts != tsResOctet && ts != tsResReal && ts != tsResBit {
+		size >>= 3
+	}
+	return size
+}
+
 func (mb *client) writeArea(area int, dbnumber int, start int, amount int, wordlen int, buffer []byte) (err error) {
 	var address, numElements, maxElements, totElements, dataSize, isoSize, length int
 	offset := 0
@@ -657,8 +681,7 @@ func (mb *client) Read(variable string, buffer []byte) (value any, err error) {
 // 2. 使用打包器验证响应
 // 3. 创建并返回ProtocolDataUnit响应
 func (mb *client) send(request *ProtocolDataUnit) (response *ProtocolDataUnit, err error) {
-	// Send request through transporter
-	// 通过传输器发送请求
+	mb.setPDUReference(request.Data)
 	dataResponse, err := mb.transporter.Send(request.Data)
 	if err != nil {
 		return
@@ -689,27 +712,34 @@ func (mb *client) send(request *ProtocolDataUnit) (response *ProtocolDataUnit, e
 	return response, err
 }
 
-// responseError extracts and returns S7 protocol error from response
-// responseError 从响应中提取并返回S7协议错误
+// setPDUReference stamps the next PDU reference into an S7 request. The
+// telegram templates carry a fixed reference, which makes every reply look
+// like the answer to every request; with a running reference the transporter
+// and the packager can tell a late reply from the expected one.
+func (mb *client) setPDUReference(request []byte) {
+	if !isS7PDU(request) {
+		return
+	}
+	ref := uint16(atomic.AddUint32(&mb.pduRef, 1))
+	binary.BigEndian.PutUint16(request[s7PDURefOffset:], ref)
+}
+
+// responseError returns the error class and code from the header of an Ack or
+// Ack_Data reply as an S7Error, or nil when the reply reports no error. Only
+// these two PDU types carry the error fields, at bytes 17-18 after the TPKT
+// and COTP headers.
 func responseError(response *ProtocolDataUnit) error {
-	s7Error := &S7Error{}
-	if response.Data != nil && len(response.Data) > 0 {
-		switch int(response.Data[1]) {
-		case 1:
-		case 7:
-			s7Error.High = response.Data[2]
-			s7Error.Low = response.Data[3]
-			break
-		case 2:
-		case 3:
-			s7Error.High = response.Data[10]
-			s7Error.Low = response.Data[11]
-			break
-		default:
-			return nil
+	data := response.Data
+	if len(data) < isoHSize+12 || data[isoHSize] != s7ProtocolID {
+		return nil
+	}
+	switch data[isoHSize+1] {
+	case s7PDUTypeAck, s7PDUTypeAckData:
+		if class, code := data[17], data[18]; class != 0 || code != 0 {
+			return &S7Error{High: class, Low: code}
 		}
 	}
-	return s7Error
+	return nil
 }
 
 // dataSize to number of byte accordingly

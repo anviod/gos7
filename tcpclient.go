@@ -30,6 +30,10 @@ const (
 	connectionTypePG    = 1 // 以 PG 方式连接到 例200 PLC 0x101 01.01
 	connectionTypeOP    = 2 // 以 OP 方式连接到 	  PLC 0x201 02.01
 	connectionTypeBasic = 3 // 基本连接			 		  0x301 03.01
+
+	// S7 PDU header behind TPKT and COTP
+	s7ProtocolID   = 0x32 // First byte of every S7 PDU
+	s7PDURefOffset = 11   // PDU reference, 2 bytes big endian, echoed by the PLC
 )
 
 // TCPClientHandler implements Packager and Transporter interface.
@@ -102,11 +106,9 @@ func TCPClientWithConnectType(address string, rack int, slot int, connectType in
 	return NewClient(handler)
 }
 
-// tcpPackager implements Packager interface.
-type tcpPackager struct {
-	//reserve for future use, this package should be pass into trans ID, pack ID
-	//or somethingelse to verify the request and response
-}
+// tcpPackager implements Packager interface. Its Verify matches the response
+// to the request by the S7 PDU reference.
+type tcpPackager struct{}
 
 // bufferPool is a pool of reusable buffers for TCP send/receive operations.
 // Uses tiered pooling: small buffers (512B) for typical PDU responses,
@@ -266,54 +268,58 @@ func (mb *tcpTransporter) SendWithContext(ctx context.Context, request []byte) (
 	if _, err = mb.conn.Write(request); err != nil {
 		return
 	}
-	done := false
-	// Use tiered pool: small buffer for typical PDU, large for max size
 	bufPtr := getBuffer(tcpMaxLength)
 	data := *bufPtr
 	defer putBuffer(bufPtr)
-	length := 0
-	for !done && err == nil {
-		// Check context cancellation between reads
-		if err = ctx.Err(); err != nil {
-			return
-		}
-		// Get TPKT (4 bytes)
-		if _, err = io.ReadFull(mb.conn, data[:4]); err != nil {
-			log.Printf("%T %+v", err, err)
-			return
-		}
-		// Read length, ignore transaction & protocol id (4 bytes)
-		length = int(binary.BigEndian.Uint16(data[2:]))
-		if length == isoHSize {
-			_, err = io.ReadFull(mb.conn, data[4:7])
-			if err != nil { // Skip remaining 3 bytes and Done is still false
+	for {
+		done := false
+		length := 0
+		for !done && err == nil {
+			// Check context cancellation between reads
+			if err = ctx.Err(); err != nil {
 				return
 			}
-		} else {
-			if length > pduSizeRequested+isoHSize || length < minPduSize {
-				err = fmt.Errorf("s7: invalid pdu")
+			// Get TPKT (4 bytes)
+			if _, err = io.ReadFull(mb.conn, data[:4]); err != nil {
+				log.Printf("%T %+v", err, err)
 				return
 			}
-			done = true
+			// Read length, ignore transaction & protocol id (4 bytes)
+			length = int(binary.BigEndian.Uint16(data[2:]))
+			if length == isoHSize {
+				_, err = io.ReadFull(mb.conn, data[4:7])
+				if err != nil { // Skip remaining 3 bytes and Done is still false
+					return
+				}
+			} else {
+				if length > pduSizeRequested+isoHSize || length < minPduSize {
+					err = fmt.Errorf("s7: invalid pdu")
+					return
+				}
+				done = true
+			}
 		}
+		// Skip remaining 3 COTP bytes
+		_, err = io.ReadFull(mb.conn, data[4:7])
+		if err != nil {
+			return
+		}
+		mb.LastPDUType = data[5] // Stores PDU Type, we need it
+		// Receives the S7 Payload
+		_, err = io.ReadFull(mb.conn, data[7:length])
+		if err != nil {
+			return
+		}
+		if pduReferenceMismatch(request, data[:length]) {
+			mb.logf("s7: discarding reply with PDU reference 0x%04x, request has 0x%04x", pduReference(data[:length]), pduReference(request))
+			continue
+		}
+		// Copy response data before returning the pooled buffer.
+		response = make([]byte, length)
+		copy(response, data[:length])
+		mb.logf("s7: received % x\n", response)
+		return response, nil
 	}
-	// Skip remaining 3 COTP bytes
-	_, err = io.ReadFull(mb.conn, data[4:7])
-	if err != nil {
-		return
-	}
-	mb.LastPDUType = data[5] // Stores PDU Type, we need it
-	// Receives the S7 Payload
-	_, err = io.ReadFull(mb.conn, data[7:length])
-	if err != nil {
-		return
-	}
-	// Copy response data to a new slice before returning the buffer to pool.
-	// response must not reference the pooled buffer after this function returns.
-	response = make([]byte, length)
-	copy(response, data[:length])
-	mb.logf("s7: received % x\n", response)
-	return
 }
 
 // Connect establishes a new connection to the address in Address.
@@ -413,7 +419,7 @@ func (mb *tcpTransporter) negotiatePduLength(ctx context.Context) error {
 	// Sends the connection request telegram
 	response, err := mb.SendWithContext(ctx, pduSizePackage)
 	if err != nil {
-		return fmt.Errorf("pdu negotiation: %w", err)
+		return fmt.Errorf("pdu negotiation: %s: %w", ErrorText(errCliNegotiatingPDU), err)
 	}
 	length := len(response)
 	if length == 27 && response[17] == 0 && response[18] == 0 { // 20 = size of Negotiate Answer
@@ -681,7 +687,32 @@ func (mb *tcpTransporter) IsHalfClosed() bool {
 	return mb.State() == closeStateHalfClosed
 }
 
-// reserve for future use, need to verify the request and response
+// isS7PDU reports whether the telegram carries an S7 PDU behind TPKT and COTP.
+// COTP connection requests/confirms and truncated telegrams do not.
+func isS7PDU(telegram []byte) bool {
+	return len(telegram) >= s7PDURefOffset+2 && telegram[isoHSize] == s7ProtocolID
+}
+
+// pduReference returns the PDU reference of a telegram for which isS7PDU holds.
+func pduReference(telegram []byte) uint16 {
+	return binary.BigEndian.Uint16(telegram[s7PDURefOffset:])
+}
+
+// pduReferenceMismatch reports whether response is an S7 PDU that does not
+// echo the PDU reference of the S7 request, i.e. it answers another request.
+func pduReferenceMismatch(request, response []byte) bool {
+	return isS7PDU(request) && isS7PDU(response) && pduReference(request) != pduReference(response)
+}
+
+// Verify checks that the response answers the request: the PDU reference the
+// client stamped into the request header must come back in the response.
+// A response with another reference belongs to an earlier request, for
+// example a late answer after a timeout, and must not be interpreted as the
+// answer to this one.
+
 func (mb *tcpPackager) Verify(request []byte, response []byte) (err error) {
+	if pduReferenceMismatch(request, response) {
+		err = fmt.Errorf("%s: request 0x%04x, response 0x%04x", ErrorText(errCliPDUReferenceMismatch), pduReference(request), pduReference(response))
+	}
 	return
 }
